@@ -79,7 +79,7 @@ created → authorized → captured → refunded
 
 ### Option A: Docker (Recommended)
 ```bash
-git clone <your-repo>
+git clone https://github.com/karthikrshet/payment-gateway.git
 cd payment-gateway
 docker-compose up --build
 ```
