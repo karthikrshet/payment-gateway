@@ -1,19 +1,27 @@
 const crypto = require('crypto');
 const { query } = require('../db');
+const { httpError } = require('../lib/errors');
+const { parsePage } = require('../lib/validate');
+const { checkWebhookUrl } = require('../webhooks/url');
+const { deliverSoon } = require('../webhooks/service');
+
+const EVENTS = ['payment.created', 'payment.authorized', 'payment.captured', 'payment.refunded', 'payment.failed'];
 
 async function registerEndpoint(req, res, next) {
   try {
     const { url, events } = req.body;
     if (!url) return res.status(400).json({ error: 'url is required' });
 
-    try { new URL(url); } catch { return res.status(400).json({ error: 'Invalid URL' }); }
+    await checkWebhookUrl(url);
+    if (events !== undefined && !(Array.isArray(events) && events.length && events.every((e) => EVENTS.includes(e)))) {
+      throw httpError(400, `events must be a list of ${EVENTS.join(', ')}`);
+    }
 
     const secret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
-    const defaultEvents = ['payment.created', 'payment.authorized', 'payment.captured', 'payment.refunded', 'payment.failed'];
 
     const result = await query(
       `INSERT INTO webhook_endpoints (merchant_id, url, events, secret) VALUES ($1,$2,$3,$4) RETURNING *`,
-      [req.user.id, url, events || defaultEvents, secret]
+      [req.user.id, url, events || EVENTS, secret]
     );
 
     res.status(201).json(result.rows[0]);
@@ -49,7 +57,8 @@ async function deleteEndpoint(req, res, next) {
 
 async function listEvents(req, res, next) {
   try {
-    const { status, limit = 20, offset = 0 } = req.query;
+    const { status } = req.query;
+    const { limit, offset } = parsePage(req.query);
     const conditions = ['wep.merchant_id = $1'];
     const values = [req.user.id];
     let idx = 2;
@@ -74,17 +83,16 @@ async function listEvents(req, res, next) {
 
 async function retryEvent(req, res, next) {
   try {
-    const result = await query(
-      `SELECT we.*, wep.url, wep.secret FROM webhook_events we
-       JOIN webhook_endpoints wep ON wep.id = we.endpoint_id
-       WHERE we.id = $1 AND wep.merchant_id = $2`,
+    const { rows } = await query(
+      `UPDATE webhook_events we SET status='pending', attempts=0, next_retry_at=NOW(), updated_at=NOW()
+       FROM webhook_endpoints wep
+       WHERE wep.id = we.endpoint_id AND we.id = $1 AND wep.merchant_id = $2 AND we.status = 'failed'
+       RETURNING we.id`,
       [req.params.id, req.user.id]
     );
-    if (!result.rows.length) return res.status(404).json({ error: 'Event not found' });
+    if (!rows.length) return res.status(404).json({ error: 'No failed event with this id' });
 
-    const row = result.rows[0];
-    await query(`UPDATE webhook_events SET status='pending', next_retry_at=NOW(), updated_at=NOW() WHERE id=$1`, [row.id]);
-
+    deliverSoon();
     res.json({ message: 'Retry scheduled' });
   } catch (err) {
     next(err);
