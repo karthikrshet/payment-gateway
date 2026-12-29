@@ -200,6 +200,9 @@ export default function PaymentDetailPage() {
           <dl className="space-y-3">
             {[
               ['Amount', <AmountDisplay amount={payment.amount} currency={payment.currency} />],
+              ...(payment.amount_refunded > 0
+                ? [['Paid back', <AmountDisplay amount={payment.amount_refunded} currency={payment.currency} />]]
+                : []),
               ['Currency', payment.currency],
               ['Description', payment.description || '—'],
               ['Idempotency Key', payment.idempotency_key
