@@ -1,29 +1,20 @@
 const paymentService = require('../services/payment.service');
+const { parseAmount, parseCurrency, parseIdempotencyKey } = require('../lib/validate');
 
 async function createPaymentIntent(req, res, next) {
   try {
     const { amount, currency, description, customer_email, customer_name, metadata } = req.body;
-    const idempotencyKey = req.headers['idempotency-key'];
-
-    if (!amount || isNaN(amount) || amount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive integer (in paise)' });
-    }
-
     const { data, idempotent } = await paymentService.createPaymentIntent({
       merchantId: req.user.id,
-      amount: parseInt(amount),
-      currency,
+      idempotencyKey: parseIdempotencyKey(req.headers['idempotency-key']),
+      amount: parseAmount(amount),
+      currency: parseCurrency(currency),
       description,
       customerEmail: customer_email,
       customerName: customer_name,
       metadata,
-      idempotencyKey,
     });
-
-    res.status(idempotent ? 200 : 201).json({
-      ...data,
-      _idempotent: idempotent,
-    });
+    res.status(idempotent ? 200 : 201).json({ ...data, _idempotent: idempotent });
   } catch (err) {
     next(err);
   }
@@ -49,7 +40,11 @@ async function capturePayment(req, res, next) {
 
 async function refundPayment(req, res, next) {
   try {
-    const result = await paymentService.refundPayment(req.params.id, req.user.id, req.body);
+    const result = await paymentService.refundPayment(req.params.id, req.user.id, {
+      amount: req.body.amount,
+      reason: req.body.reason,
+      idempotencyKey: parseIdempotencyKey(req.headers['idempotency-key']),
+    });
     res.json(result);
   } catch (err) {
     next(err);

@@ -1,5 +1,6 @@
-const { query, withTransaction } = require('../db');
 const crypto = require('crypto');
+const { query } = require('../db');
+const { checkWebhookUrl } = require('./url');
 
 const RETRY_DELAYS_MS = [
   5_000,      // 1st retry: 5s
@@ -8,129 +9,140 @@ const RETRY_DELAYS_MS = [
   1_800_000,  // 4th retry: 30 min
   3_600_000,  // 5th retry: 1 hour
 ];
+const TIMEOUT_MS = 10_000;
+/** Longer than a delivery can take. If the server dies on the way, the event is due again after this. */
+const LEASE_SECONDS = 60;
+const BATCH = 10;
 
 // Sign webhook payload (HMAC-SHA256, Stripe-style)
-function signPayload(secret, payload) {
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signed = `${timestamp}.${payload}`;
-  const signature = crypto.createHmac('sha256', secret).update(signed).digest('hex');
+function signPayload(secret, payload, timestamp = Math.floor(Date.now() / 1000)) {
+  const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
   return `t=${timestamp},v1=${signature}`;
 }
 
-// Deliver a single webhook event
-async function deliverWebhookEvent(event, endpoint) {
-  const payloadStr = JSON.stringify(event.payload);
-  const signature = signPayload(endpoint.secret, payloadStr);
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000); // 10s timeout
-
-  try {
-    const response = await fetch(endpoint.url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Webhook-Signature': signature,
-        'X-Webhook-Event': event.event_type,
-        'X-Webhook-Delivery': event.id,
-      },
-      body: payloadStr,
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeout);
-    return { success: response.ok, statusCode: response.status, body: await response.text().catch(() => '') };
-  } catch (err) {
-    clearTimeout(timeout);
-    return { success: false, statusCode: null, body: err.message };
-  }
-}
-
-// Fire an event to all matching webhook endpoints for a merchant
-async function fireEvent(merchantId, eventType, paymentData) {
-  const endpoints = await query(
-    `SELECT * FROM webhook_endpoints WHERE merchant_id = $1 AND is_active = TRUE AND $2 = ANY(events)`,
+/**
+ * Writes one row per matching endpoint with the caller's own transaction. If that
+ * transaction is rolled back, the event never existed and nobody is told about it.
+ */
+async function queueEvent(client, merchantId, eventType, paymentData) {
+  const { rows } = await client.query(
+    'SELECT id FROM webhook_endpoints WHERE merchant_id = $1 AND is_active = TRUE AND $2 = ANY(events)',
     [merchantId, eventType]
   );
-
-  for (const endpoint of endpoints.rows) {
+  for (const endpoint of rows) {
+    const id = crypto.randomUUID();
     const payload = {
-      id: `evt_${Date.now()}`,
+      id: `evt_${id}`,
       type: eventType,
       created: Math.floor(Date.now() / 1000),
       data: { object: paymentData },
     };
-
-    const eventRes = await query(
-      `INSERT INTO webhook_events (endpoint_id, payment_intent_id, event_type, payload, status, max_attempts)
-       VALUES ($1,$2,$3,$4,'pending',$5) RETURNING *`,
-      [endpoint.id, paymentData.id, eventType, JSON.stringify(payload), RETRY_DELAYS_MS.length + 1]
+    await client.query(
+      `INSERT INTO webhook_events (id, endpoint_id, payment_intent_id, event_type, payload, status, max_attempts, next_retry_at)
+       VALUES ($1,$2,$3,$4,$5,'pending',$6,NOW())`,
+      [id, endpoint.id, paymentData.id, eventType, JSON.stringify(payload), RETRY_DELAYS_MS.length + 1]
     );
-
-    // Deliver immediately (async)
-    processWebhookEvent(eventRes.rows[0], endpoint).catch(console.error);
   }
 }
 
-async function processWebhookEvent(event, endpoint) {
-  const result = await deliverWebhookEvent(event, endpoint);
+/** Takes due events. SKIP LOCKED and the lease keep two workers from sending the same one. */
+async function claimDue() {
+  const { rows } = await query(
+    `UPDATE webhook_events we
+     SET next_retry_at = NOW() + make_interval(secs => $1), updated_at = NOW()
+     FROM webhook_endpoints wep
+     WHERE wep.id = we.endpoint_id AND we.id IN (
+       SELECT id FROM webhook_events
+       WHERE status IN ('pending','retrying') AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+       ORDER BY created_at
+       LIMIT $2
+       FOR UPDATE SKIP LOCKED
+     )
+     RETURNING we.id, we.attempts, we.payload, we.event_type, wep.url, wep.secret`,
+    [LEASE_SECONDS, BATCH]
+  );
+  return rows;
+}
+
+async function send(event) {
+  const body = JSON.stringify(event.payload);
+  try {
+    const url = await checkWebhookUrl(event.url); // again: the name may point elsewhere by now
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Webhook-Signature': signPayload(event.secret, body),
+        'X-Webhook-Event': event.event_type,
+        'X-Webhook-Delivery': event.id,
+      },
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const text = await response.text().catch(() => '');
+    return { ok: response.ok, code: response.status, body: text.slice(0, 2000) };
+  } catch (err) {
+    return { ok: false, code: null, body: err.message };
+  }
+}
+
+async function deliver(event) {
+  const result = await send(event);
   const attempts = event.attempts + 1;
+  const delay = RETRY_DELAYS_MS[attempts - 1];
+  const status = result.ok ? 'delivered' : delay === undefined ? 'failed' : 'retrying';
+  await query(
+    `UPDATE webhook_events
+     SET status=$1::text, attempts=$2, last_response_code=$3, last_response_body=$4,
+         delivered_at = CASE WHEN $1::text = 'delivered' THEN NOW() END,
+         next_retry_at = CASE WHEN $1::text = 'retrying' THEN NOW() + make_interval(secs => $5) END,
+         updated_at=NOW()
+     WHERE id=$6`,
+    [status, attempts, result.code, result.body, (delay ?? 0) / 1000, event.id]
+  );
+}
 
-  if (result.success) {
-    await query(
-      `UPDATE webhook_events SET status='delivered', attempts=$1, last_response_code=$2, last_response_body=$3, delivered_at=NOW(), updated_at=NOW() WHERE id=$4`,
-      [attempts, result.statusCode, result.body, event.id]
-    );
-    console.log(`✅ Webhook delivered: ${event.event_type} to ${endpoint.url}`);
-  } else {
-    const retryDelay = RETRY_DELAYS_MS[attempts - 1];
-    if (retryDelay !== undefined) {
-      const nextRetry = new Date(Date.now() + retryDelay);
-      await query(
-        `UPDATE webhook_events SET status='retrying', attempts=$1, last_response_code=$2, last_response_body=$3, next_retry_at=$4, updated_at=NOW() WHERE id=$5`,
-        [attempts, result.statusCode, result.body, nextRetry, event.id]
-      );
-      console.log(`⏰ Webhook retry scheduled in ${retryDelay / 1000}s: ${event.event_type}`);
-
-      setTimeout(() => retryWebhookEvent(event.id, endpoint).catch(console.error), retryDelay);
-    } else {
-      await query(
-        `UPDATE webhook_events SET status='failed', attempts=$1, last_response_code=$2, last_response_body=$3, updated_at=NOW() WHERE id=$4`,
-        [attempts, result.statusCode, result.body, event.id]
-      );
-      console.log(`❌ Webhook permanently failed after ${attempts} attempts: ${event.event_type}`);
-    }
+/** Sends everything that is due now. */
+async function deliverDue() {
+  for (;;) {
+    const events = await claimDue();
+    if (!events.length) return;
+    await Promise.all(events.map(deliver));
   }
 }
 
-async function retryWebhookEvent(eventId, endpoint) {
-  const res = await query('SELECT * FROM webhook_events WHERE id = $1', [eventId]);
-  if (!res.rows.length) return;
-  const event = res.rows[0];
-  if (event.status === 'delivered') return; // Already succeeded
-  await processWebhookEvent(event, endpoint);
-}
+let running = null;
+let again = false;
 
-// Background poller: retry missed/stuck events on server restart
-async function startRetryPoller() {
-  setInterval(async () => {
-    try {
-      const stuckEvents = await query(
-        `SELECT we.*, wep.url, wep.secret FROM webhook_events we
-         JOIN webhook_endpoints wep ON wep.id = we.endpoint_id
-         WHERE we.status IN ('pending','retrying') AND (we.next_retry_at IS NULL OR we.next_retry_at <= NOW())
-         LIMIT 10`
-      );
-
-      for (const row of stuckEvents.rows) {
-        const event = { id: row.id, attempts: row.attempts, payload: row.payload, event_type: row.event_type };
-        const endpoint = { id: row.endpoint_id, url: row.url, secret: row.secret };
-        processWebhookEvent(event, endpoint).catch(console.error);
+/** Starts a delivery run in the background, at most one per process. */
+function deliverSoon() {
+  if (running) {
+    again = true;
+    return running;
+  }
+  running = deliverDue()
+    .catch((err) => console.error('Webhook delivery error:', err.message))
+    .finally(() => {
+      running = null;
+      if (again) {
+        again = false;
+        deliverSoon();
       }
-    } catch (err) {
-      console.error('Retry poller error:', err);
-    }
-  }, 60_000); // Check every minute
+    });
+  return running;
 }
 
-module.exports = { fireEvent, startRetryPoller };
+/** Waits until no delivery run is active. */
+async function idle() {
+  while (running) await running;
+}
+
+function startDeliveryWorker(intervalMs = 5_000) {
+  deliverSoon(); // events that were due while the server was down
+  const timer = setInterval(deliverSoon, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+module.exports = { queueEvent, deliverSoon, deliverDue, idle, startDeliveryWorker, signPayload, RETRY_DELAYS_MS };

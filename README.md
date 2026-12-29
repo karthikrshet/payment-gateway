@@ -1,188 +1,85 @@
-# 💳 PayGateway — Stripe-Inspired Payment Gateway
+# PayGateway
 
-> Built by **Karthik Rajesh Shet** · MCA Graduate · Bengaluru
+[![CI](https://github.com/karthikrshet/payment-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/karthikrshet/payment-gateway/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A full-stack, production-grade payment gateway simulation replicating how Stripe works under the hood — idempotent APIs, payment lifecycle state machine, webhook delivery with retry logic, and a beautiful React dashboard.
+A small payment gateway to learn from: an API in the style of Stripe, PostgreSQL, signed webhooks and a React dashboard. **It is a simulation. The bank is a random number, and no real money moves.**
 
----
+The interesting part is what happens when things go wrong at the same moment. The tests run against a real PostgreSQL and check these cases:
 
-## 🏗️ Architecture
+| What goes wrong | What happens |
+| --- | --- |
+| The same request arrives 20 times at once | One payment. The other 19 get the same one back |
+| Two merchants use the same `Idempotency-Key` | Two payments. A key belongs to its merchant |
+| A key is used again for another amount | `422`. It is a bug in the caller, so it is not hidden |
+| Six refunds of 40% at once | Two succeed. Never more goes back than was paid |
+| A capture is rolled back | No webhook says that it happened |
+| The merchant's server is down | Five more tries, then the event can be sent again by hand |
+| Several workers look for due webhooks | Each event is sent by one of them |
+| A webhook URL points into the own network | Refused in production |
 
-```
-payment-gateway/
-├── backend/                   # Node.js + Express API
-│   └── src/
-│       ├── controllers/       # HTTP handlers
-│       │   ├── auth.controller.js
-│       │   ├── payment.controller.js
-│       │   └── webhook.controller.js
-│       ├── services/
-│       │   └── payment.service.js   # Core business logic + state machine
-│       ├── webhooks/
-│       │   └── service.js           # Delivery engine + retry scheduler
-│       ├── middleware/
-│       │   ├── auth.js              # JWT + API Key auth
-│       │   └── index.js             # Idempotency + error handler
-│       ├── db/
-│       │   ├── index.js             # pg Pool + transaction helpers
-│       │   └── schema.sql           # All tables + indexes
-│       ├── routes/index.js
-│       └── index.js                 # Express app entry
-│
-└── frontend/                  # React + Tailwind CSS
-    └── src/
-        ├── pages/
-        │   ├── AuthPage.jsx          # Login / Register
-        │   ├── DashboardPage.jsx     # Stats + charts
-        │   ├── PaymentsPage.jsx      # List + create payments
-        │   ├── PaymentDetailPage.jsx # Lifecycle controls + audit trail
-        │   ├── WebhooksPage.jsx      # Endpoints + event log
-        │   └── APIKeysPage.jsx       # Keys + cURL examples
-        ├── components/dashboard/
-        │   ├── Sidebar.jsx
-        │   └── UIComponents.jsx
-        ├── hooks/useAuth.js
-        └── utils/api.js
-```
+## Start
 
----
+With Docker:
 
-## ⚡ Key Features
-
-### 1. Payment Lifecycle State Machine
-```
-created → authorized → captured → refunded
-                  ↘ failed
-```
-- Strict state transitions enforced server-side with `FOR UPDATE` row locking
-- 90% simulated authorization success rate (10% failure = realistic testing)
-
-### 2. Idempotent APIs
-- `Idempotency-Key` header prevents duplicate charges on retry
-- Checked at **both** DB level (UNIQUE constraint) and application level
-- Returns cached response instantly for duplicate requests
-
-### 3. Webhook Delivery with Retry Logic
-- Events fired async (non-blocking) on every state transition
-- **Retry schedule**: 5s → 30s → 5min → 30min → 1hr
-- **HMAC-SHA256 signature** (Stripe-style): `X-Webhook-Signature: t={ts},v1={sig}`
-- Background poller recovers missed events on server restart
-
-### 4. PostgreSQL Transactions
-- All state changes wrapped in transactions (`BEGIN/COMMIT/ROLLBACK`)
-- Audit log records every status transition
-- Referential integrity with foreign keys
-
----
-
-## 🚀 Getting Started
-
-### Option A: Docker (Recommended)
 ```bash
 git clone https://github.com/karthikrshet/payment-gateway.git
 cd payment-gateway
-docker-compose up --build
-```
-- Frontend → http://localhost:3000
-- Backend API → http://localhost:5000/api
-
-### Option B: Local Development
-
-**Prerequisites:** Node.js 18+, PostgreSQL 14+
-
-**Backend:**
-```bash
-cd backend
-cp .env.example .env        # Edit DB credentials
-npm install
-npm run dev                 # Starts on port 5000
+docker compose up --build
 ```
 
-**Frontend:**
-```bash
-cd frontend
-npm install
-npm start                   # Starts on port 3000
-```
+The dashboard is on <http://localhost:3000>, the API on <http://localhost:5000/api>.
 
----
-
-## 📡 API Reference
-
-### Auth
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/auth/register` | Create merchant account |
-| POST | `/api/auth/login` | Get JWT token |
-| GET | `/api/auth/me` | Current user info |
-
-### Payments
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/payments` | Create payment intent |
-| GET | `/api/payments` | List payments (filterable) |
-| GET | `/api/payments/:id` | Get payment + audit trail |
-| POST | `/api/payments/:id/authorize` | Authorize payment |
-| POST | `/api/payments/:id/capture` | Capture authorized payment |
-| POST | `/api/payments/:id/refund` | Issue refund |
-| GET | `/api/payments/stats` | Dashboard stats |
-
-### Webhooks
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/webhooks/endpoints` | Register endpoint |
-| GET | `/api/webhooks/endpoints` | List endpoints |
-| DELETE | `/api/webhooks/endpoints/:id` | Remove endpoint |
-| GET | `/api/webhooks/events` | Event delivery log |
-| POST | `/api/webhooks/events/:id/retry` | Manual retry |
-
----
-
-## 🔐 Authentication
-
-Two methods supported:
+Without Docker you need Node.js 22 and PostgreSQL 14 or newer:
 
 ```bash
-# API Key (server-to-server)
-curl -H "X-Api-Key: pk_yourkey..."
-
-# JWT Bearer (session / UI)
-curl -H "Authorization: Bearer eyJ..."
+cd backend && cp .env.example .env && npm install && npm run dev
+cd frontend && npm install && npm start
 ```
 
----
-
-## 🧪 Testing the Full Lifecycle
+## Test
 
 ```bash
-# 1. Register
-curl -X POST /api/auth/register -d '{"name":"Test","email":"test@test.com","password":"password123"}'
-
-# 2. Create payment (with idempotency key)
-curl -X POST /api/payments \
-  -H "Idempotency-Key: test-key-001" \
-  -d '{"amount": 100000, "currency": "INR", "customer_name": "Karthik"}'
-
-# 3. Authorize → Capture → Refund
-curl -X POST /api/payments/{id}/authorize
-curl -X POST /api/payments/{id}/capture
-curl -X POST /api/payments/{id}/refund -d '{"reason": "customer_request"}'
+createdb gateway_test
+cd backend && DB_HOST=localhost DB_PASSWORD=password npm test
 ```
 
----
+## How it works
 
-## 🛠️ Tech Stack
+```text
+created ──▶ authorized ──▶ captured ──▶ refunded
+   │                         ▲  │
+   └──▶ failed               └──┘ partial refund
+```
 
-| Layer | Technology |
-|-------|-----------|
-| Backend | Node.js, Express.js |
-| Database | PostgreSQL (pg pool, transactions) |
-| Auth | JWT + HMAC-SHA256 |
-| Frontend | React 18, React Router v6 |
-| Styling | Tailwind CSS |
-| Charts | Recharts |
-| Containerization | Docker, Docker Compose |
+- **One step at a time.** Every change locks the payment (`SELECT … FOR UPDATE`), checks the state machine and writes to the audit log, in one transaction.
+- **Idempotency is decided by the database.** A unique index on merchant and key picks the winner. There is no cache that could disagree, and it still works after a restart and with several servers.
+- **Webhooks use an outbox.** The event is saved in the same transaction as the payment. A worker sends it after the commit, claims events with `FOR UPDATE SKIP LOCKED`, and tries again after 5 s, 30 s, 5 min, 30 min and 1 h.
+- **Partial refunds add up.** The payment stays `captured` until everything is paid back.
+- **Money is a whole number of paise.** `12.5` or `"1e3"` is refused, not rounded.
 
----
+A webhook can arrive twice if the server dies between sending and noting it. Use its `id` to notice that. To check the signature, compare `v1` in `X-Webhook-Signature: t=…,v1=…` with the HMAC-SHA256 of `{t}.{raw body}`, using the secret of the endpoint.
 
-*Built as part of Karthik Rajesh Shet's portfolio — demonstrating distributed systems, payment infrastructure, and full-stack engineering.*
+## API
+
+Send `Authorization: Bearer <token>` or `X-Api-Key: <key>`.
+
+| | | |
+| --- | --- | --- |
+| `POST` | `/api/auth/register`, `/api/auth/login` | Account and token |
+| `POST` | `/api/payments` | New payment. Takes an `Idempotency-Key` |
+| `GET` | `/api/payments`, `/api/payments/:id` | List, or one with its trail |
+| `POST` | `/api/payments/:id/authorize`, `/capture` | Next step |
+| `POST` | `/api/payments/:id/refund` | All that is left, or `amount`. Takes an `Idempotency-Key` |
+| `GET` | `/api/payments/stats` | Totals |
+| `GET` `POST` `DELETE` | `/api/webhooks/endpoints` | Where webhooks go |
+| `GET` | `/api/webhooks/events` | What was sent |
+| `POST` | `/api/webhooks/events/:id/retry` | Send a failed event again |
+
+## What is missing
+
+This is not ready for real payments. API keys are stored as they are and not as a hash, there is one key per merchant, no settlement and no double-entry ledger. A webhook host is checked before sending, but the connection is not pinned to the checked address. [InvarPay](https://github.com/karthikrshet/InvarPay) goes further with ledgers, settlements and recovery.
+
+## License
+
+[MIT](LICENSE)

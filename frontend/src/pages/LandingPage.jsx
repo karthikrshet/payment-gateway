@@ -12,13 +12,13 @@ const FEATURES = [
   {
     icon: "⌘",
     title: "Idempotent APIs",
-    desc: "Idempotency-Key header prevents duplicate charges on retry — enforced at both DB and application layer.",
-    tag: "UNIQUE constraint",
+    desc: "A retry with the same Idempotency-Key returns the same payment, even when both arrive at once.",
+    tag: "one key per merchant",
   },
   {
     icon: "↗",
     title: "Webhook Engine",
-    desc: "Async delivery with exponential retry — 5s → 30s → 5min → 30min → 1hr. HMAC-SHA256 signed.",
+    desc: "Saved in the same transaction as the payment, sent after the commit, retried five times. HMAC-SHA256 signed.",
     tag: "Stripe-style",
   },
   {
@@ -36,7 +36,7 @@ const FEATURES = [
   {
     icon: "◈",
     title: "Rate Limiting",
-    desc: "200 requests per 15-minute window with express-rate-limit. Production-grade from day one.",
+    desc: "200 requests per 15-minute window with express-rate-limit.",
     tag: "200 req/15min",
   },
 ];
@@ -309,9 +309,9 @@ export default function LandingPage() {
         <div style={{ marginBottom: 48, textAlign: "center" }}>
           <Badge color="#60a5fa">Features</Badge>
           <h2 style={{ fontSize: 36, fontWeight: 700, color: "#f1f5f9", marginTop: 16, letterSpacing: "-0.02em" }}>
-            Production-grade internals
+            How it works inside
           </h2>
-          <p style={{ color: "#64748b", fontSize: 16, marginTop: 8 }}>Every component mirrors real payment infrastructure</p>
+          <p style={{ color: "#64748b", fontSize: 16, marginTop: 8 }}>A simulation. No real money moves</p>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 16 }}>
           {FEATURES.map((f) => <FeatureCard key={f.title} {...f} />)}

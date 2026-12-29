@@ -1,20 +1,22 @@
 const express = require('express');
 const router = express.Router();
-const { authenticate } = require('../middleware/auth');
-const { idempotencyMiddleware } = require('../middleware');
+const auth = require('../middleware/auth');
+const { catchErrors } = require('../lib/errors');
 const authCtrl = require('../controllers/auth.controller');
 const paymentCtrl = require('../controllers/payment.controller');
 const webhookCtrl = require('../controllers/webhook.controller');
 
+const authenticate = catchErrors(auth.authenticate);
+
 // ── Auth ─────────────────────────────────────────────────────────────────────
 router.post('/auth/register', authCtrl.register);
 router.post('/auth/login', authCtrl.login);
-router.get('/auth/me', authenticate, authCtrl.getMe);
+router.get('/auth/me', authenticate, catchErrors(authCtrl.getMe));
 
 // ── Payments ─────────────────────────────────────────────────────────────────
 router.get('/payments/stats', authenticate, paymentCtrl.getStats);
 router.get('/payments', authenticate, paymentCtrl.listPaymentIntents);
-router.post('/payments', authenticate, idempotencyMiddleware, paymentCtrl.createPaymentIntent);
+router.post('/payments', authenticate, paymentCtrl.createPaymentIntent);
 router.get('/payments/:id', authenticate, paymentCtrl.getPaymentIntent);
 router.post('/payments/:id/authorize', authenticate, paymentCtrl.authorizePayment);
 router.post('/payments/:id/capture', authenticate, paymentCtrl.capturePayment);
@@ -43,10 +45,10 @@ router.get('/health', async (req, res) => {
       uptimeSeconds: Math.floor(process.uptime()),
     });
   } catch (err) {
+    console.error('Health check:', err.message);
     res.status(503).json({
       status: 'error',
       database: 'disconnected',
-      error: err.message,
       timestamp: new Date().toISOString(),
     });
   }
