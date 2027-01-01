@@ -26,5 +26,8 @@
     "development": [
       "last 1 chrome version"
     ]
+  },
+  "overrides": {
+    "qs": "^6.16.3"
   }
 }
